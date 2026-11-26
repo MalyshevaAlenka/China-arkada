@@ -1,0 +1,817 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Cosmic Runner — Алены</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    font-family: 'Courier New', monospace;
+    color: #fff;
+    overflow: hidden;
+  }
+  canvas {
+    background: linear-gradient(180deg, #0a0a2e 0%, #000 100%);
+    border: 2px solid #4af;
+    box-shadow: 0 0 30px #4af;
+    image-rendering: pixelated;
+  }
+  #ui {
+    position: absolute;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 800px;
+    display: flex;
+    justify-content: space-between;
+    padding: 0 20px;
+    font-size: 18px;
+    text-shadow: 0 0 10px #4af;
+    pointer-events: none;
+  }
+  #overlay {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    background: rgba(0,0,0,0.7);
+    text-align: center;
+  }
+  #overlay h1 { font-size: 48px; color: #4af; text-shadow: 0 0 20px #4af; margin-bottom: 20px; }
+  #overlay p { font-size: 18px; margin: 8px 0; }
+  #overlay button {
+    margin-top: 30px;
+    padding: 12px 30px;
+    font-size: 20px;
+    background: transparent;
+    color: #4af;
+    border: 2px solid #4af;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.2s;
+  }
+  #overlay button:hover { background: #4af; color: #000; box-shadow: 0 0 20px #4af; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<canvas id="game" width="960" height="540"></canvas>
+
+<div id="ui" class="hidden">
+  <div>⚡ <span id="coins">0</span> / <span id="target">10</span></div>
+  <div>УРОВЕНЬ: <span id="level">1</span></div>
+  <div>❤️ <span id="lives">3</span></div>
+</div>
+
+<div id="overlay">
+  <h1>COSMIC RUNNER</h1>
+  <p>← → или A/D — движение</p>
+  <p>ПРОБЕЛ или ↑ — прыжок (удерживай выше)</p>
+  <p>Собери 10 энергоячеек и найди портал!</p>
+  <button id="startBtn">СТАРТ</button>
+</div>
+
+<script>
+// ============================================================
+//  COSMIC RUNNER — полноценный прототип
+// ============================================================
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+const ui = document.getElementById('ui');
+const overlay = document.getElementById('overlay');
+const startBtn = document.getElementById('startBtn');
+const coinsEl = document.getElementById('coins');
+const targetEl = document.getElementById('target');
+const levelEl = document.getElementById('level');
+const livesEl = document.getElementById('lives');
+
+// ---------- AUDIO (простые бипы через Web Audio API) ----------
+const Audio = (() => {
+  let ctx;
+  try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e) {}
+  const beep = (freq, dur, type='square', vol=0.1) => {
+    if (!ctx) return;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.value = vol;
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(); o.stop(ctx.currentTime + dur);
+  };
+  return {
+    jump:    () => beep(600, 0.1, 'square', 0.08),
+    land:    () => beep(180, 0.08, 'triangle', 0.1),
+    coin:    () => { beep(880, 0.08, 'sine', 0.12); setTimeout(()=>beep(1320, 0.1, 'sine', 0.12), 60); },
+    hurt:    () => beep(120, 0.3, 'sawtooth', 0.15),
+    portal:  () => { beep(440,0.1,'sine',0.1); setTimeout(()=>beep(660,0.1,'sine',0.1),100); setTimeout(()=>beep(880,0.2,'sine',0.1),200); }
+  };
+})();
+
+// ---------- INPUT ----------
+const Input = {
+  keys: {},
+  justPressed: {},
+  init() {
+    window.addEventListener('keydown', e => {
+      if (!this.keys[e.code]) this.justPressed[e.code] = true;
+      this.keys[e.code] = true;
+      if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+    });
+    window.addEventListener('keyup', e => { this.keys[e.code] = false; });
+  },
+  left()  { return this.keys['ArrowLeft']  || this.keys['KeyA']; },
+  right() { return this.keys['ArrowRight'] || this.keys['KeyD']; },
+  jumpHeld()  { return this.keys['Space'] || this.keys['ArrowUp'] || this.keys['KeyW']; },
+  jumpPressed() {
+    const p = this.justPressed['Space'] || this.justPressed['ArrowUp'] || this.justPressed['KeyW'];
+    return p;
+  },
+  clear() { this.justPressed = {}; }
+};
+Input.init();
+
+// ---------- STARS (параллакс фон) ----------
+const stars = [];
+for (let i = 0; i < 150; i++) {
+  stars.push({
+    x: Math.random() * W,
+    y: Math.random() * H,
+    size: Math.random() * 2 + 0.5,
+    speed: Math.random() * 0.3 + 0.1,
+    brightness: Math.random() * 0.7 + 0.3
+  });
+}
+
+// ---------- OBJECT POOLS ----------
+const particlePool = [];
+const coinPool = [];
+const enemyPool = [];
+const platformPool = [];
+
+// ---------- PARTICLE ----------
+class Particle {
+  constructor() { this.active = false; }
+  spawn(x, y, vx, vy, color, life=0.5) {
+    this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+    this.color = color; this.life = life; this.maxLife = life;
+    this.size = Math.random() * 3 + 1;
+    this.active = true;
+  }
+  update(dt) {
+    if (!this.active) return;
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.vy += 400 * dt;
+    this.life -= dt;
+    if (this.life <= 0) this.active = false;
+  }
+  draw(ctx, camX) {
+    if (!this.active) return;
+    ctx.globalAlpha = this.life / this.maxLife;
+    ctx.fillStyle = this.color;
+    ctx.fillRect(this.x - camX, this.y, this.size, this.size);
+    ctx.globalAlpha = 1;
+  }
+}
+function getParticle() {
+  for (let p of particlePool) if (!p.active) return p;
+  const p = new Particle();
+  particlePool.push(p);
+  return p;
+}
+function burst(x, y, color, count=8) {
+  for (let i = 0; i < count; i++) {
+    const p = getParticle();
+    const a = Math.random() * Math.PI * 2;
+    const s = Math.random() * 150 + 50;
+    p.spawn(x, y, Math.cos(a)*s, Math.sin(a)*s - 50, color, 0.4 + Math.random()*0.3);
+  }
+}
+
+// ---------- PLATFORM ----------
+class Platform {
+  constructor() { this.active = false; }
+  spawn(x, y, w, h, moving=false, moveRange=0) {
+    this.x = x; this.y = y; this.w = w; this.h = h;
+    this.moving = moving;
+    this.originX = x;
+    this.moveRange = moveRange;
+    this.moveTime = Math.random() * Math.PI * 2;
+    this.active = true;
+  }
+  update(dt) {
+    if (!this.active) return;
+    if (this.moving) {
+      this.moveTime += dt * 1.5;
+      this.x = this.originX + Math.sin(this.moveTime) * this.moveRange;
+    }
+  }
+  draw(ctx, camX) {
+    if (!this.active) return;
+    const sx = this.x - camX;
+    // металлическая платформа с неоновой подсветкой
+    const grad = ctx.createLinearGradient(sx, this.y, sx, this.y + this.h);
+    grad.addColorStop(0, '#556');
+    grad.addColorStop(1, '#223');
+    ctx.fillStyle = grad;
+    ctx.fillRect(sx, this.y, this.w, this.h);
+    // верхний неон
+    ctx.fillStyle = this.moving ? '#f4a' : '#4af';
+    ctx.fillRect(sx, this.y, this.w, 3);
+    // детали
+    ctx.fillStyle = '#000';
+    for (let i = 10; i < this.w - 10; i += 20) {
+      ctx.fillRect(sx + i, this.y + 8, 6, 2);
+    }
+  }
+}
+function getPlatform() {
+  for (let p of platformPool) if (!p.active) return p;
+  const p = new Platform();
+  platformPool.push(p);
+  return p;
+}
+
+// ---------- COIN ----------
+class Coin {
+  constructor() { this.active = false; }
+  spawn(x, y) {
+    this.x = x; this.y = y; this.r = 10;
+    this.active = true; this.t = Math.random() * Math.PI * 2;
+  }
+  update(dt) {
+    if (!this.active) return;
+    this.t += dt * 3;
+  }
+  draw(ctx, camX) {
+    if (!this.active) return;
+    const sx = this.x - camX;
+    const pulse = Math.sin(this.t) * 0.3 + 1;
+    ctx.save();
+    ctx.shadowColor = '#ff0';
+    ctx.shadowBlur = 15;
+    ctx.fillStyle = '#ff0';
+    ctx.beginPath();
+    ctx.arc(sx, this.y, this.r * pulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(sx, this.y, this.r * pulse * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+function getCoin() {
+  for (let c of coinPool) if (!c.active) return c;
+  const c = new Coin();
+  coinPool.push(c);
+  return c;
+}
+
+// ---------- ENEMY (дрон) ----------
+class Enemy {
+  constructor() { this.active = false; }
+  spawn(x, y, speed=80) {
+    this.x = x; this.y = y; this.originY = y;
+    this.w = 32; this.h = 24;
+    this.speed = speed;
+    this.t = Math.random() * Math.PI * 2;
+    this.active = true;
+  }
+  update(dt) {
+    if (!this.active) return;
+    this.t += dt * 2;
+    this.y = this.originY + Math.sin(this.t) * 30;
+  }
+  draw(ctx, camX) {
+    if (!this.active) return;
+    const sx = this.x - camX;
+    // корпус
+    ctx.fillStyle = '#a22';
+    ctx.fillRect(sx - this.w/2, this.y - this.h/2, this.w, this.h);
+    // глаз
+    ctx.fillStyle = '#f44';
+    ctx.shadowColor = '#f44';
+    ctx.shadowBlur = 10;
+    ctx.fillRect(sx - 4, this.y - 4, 8, 8);
+    ctx.shadowBlur = 0;
+    // антенны
+    ctx.strokeStyle = '#666';
+    ctx.beginPath();
+    ctx.moveTo(sx - 10, this.y - this.h/2);
+    ctx.lineTo(sx - 14, this.y - this.h/2 - 8);
+    ctx.moveTo(sx + 10, this.y - this.h/2);
+    ctx.lineTo(sx + 14, this.y - this.h/2 - 8);
+    ctx.stroke();
+  }
+}
+function getEnemy() {
+  for (let e of enemyPool) if (!e.active) return e;
+  const e = new Enemy();
+  enemyPool.push(e);
+  return e;
+}
+
+// ---------- PLAYER (астронавт) ----------
+const Player = {
+  x: 100, y: 300,
+  w: 28, h: 40,
+  vx: 0, vy: 0,
+  onGround: false,
+  facing: 1,
+  // "сочный" прыжок
+  coyoteTime: 0,       // время после схода с платформы, когда ещё можно прыгнуть
+  jumpBuffer: 0,       // время после нажатия прыжка, в течение которого он сработает при приземлении
+  jumpHeldTime: 0,     // для variable jump height
+  jumping: false,
+  // анимация
+  runAnim: 0,
+  // жизнь
+  invuln: 0,
+  alive: true,
+
+  reset(x, y) {
+    this.x = x; this.y = y;
+    this.vx = 0; this.vy = 0;
+    this.onGround = false;
+    this.alive = true;
+    this.invuln = 0;
+    this.coyoteTime = 0;
+    this.jumpBuffer = 0;
+  },
+
+  update(dt) {
+    if (!this.alive) return;
+
+    // горизонтальное движение
+    const accel = 1800, maxSpeed = 260, friction = 1600;
+    let targetVX = 0;
+    if (Input.left())  { targetVX = -maxSpeed; this.facing = -1; }
+    if (Input.right()) { targetVX =  maxSpeed; this.facing =  1; }
+
+    if (targetVX !== 0) {
+      this.vx += (targetVX - this.vx) * Math.min(1, accel * dt / maxSpeed);
+    } else {
+      // торможение
+      if (this.vx > 0) this.vx = Math.max(0, this.vx - friction * dt);
+      else if (this.vx < 0) this.vx = Math.min(0, this.vx + friction * dt);
+    }
+
+    // прыжок с coyote time и jump buffer
+    this.coyoteTime -= dt;
+    this.jumpBuffer -= dt;
+    if (Input.jumpPressed()) this.jumpBuffer = 0.12;
+
+    if (this.jumpBuffer > 0 && this.coyoteTime > 0) {
+      this.vy = -480;
+      this.jumping = true;
+      this.jumpHeldTime = 0;
+      this.coyoteTime = 0;
+      this.jumpBuffer = 0;
+      Audio.jump();
+      burst(this.x, this.y + this.h/2, '#4af', 6);
+    }
+
+    // variable jump height — если отпустили рано, прыжок ниже
+    if (this.jumping) {
+      this.jumpHeldTime += dt;
+      if (!Input.jumpHeld() && this.jumpHeldTime < 0.15) {
+        this.vy *= 0.5;
+        this.jumping = false;
+      }
+      if (this.jumpHeldTime > 0.18) this.jumping = false;
+    }
+
+    // гравитация (чуть сильнее при падении — для "сочности")
+    const gravity = this.vy < 0 && Input.jumpHeld() ? 1400 : 1900;
+    this.vy += gravity * dt;
+    if (this.vy > 900) this.vy = 900; // terminal velocity — защита от туннелирования
+
+    // движение + коллизии
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+
+    // коллизии с платформами
+    this.onGround = false;
+    for (let p of platformPool) {
+      if (!p.active) continue;
+      if (this.x + this.w/2 > p.x && this.x - this.w/2 < p.x + p.w) {
+        // приземление сверху
+        if (this.vy >= 0 &&
+            this.y + this.h/2 >= p.y &&
+            this.y + this.h/2 - this.vy * dt <= p.y + 4) {
+          this.y = p.y - this.h/2;
+          if (this.vy > 200) {
+            Audio.land();
+            burst(this.x, this.y + this.h/2, '#fff', 5);
+          }
+          this.vy = 0;
+          this.onGround = true;
+          this.coyoteTime = 0.1;
+          this.jumping = false;
+          // если платформа движется — тащим игрока
+          if (p.moving) {
+            const prevX = p.originX + Math.sin(p.moveTime - 1.5*dt) * p.moveRange;
+            this.x += (p.x - prevX);
+          }
+        }
+      }
+    }
+
+    // анимация бега
+    if (this.onGround && Math.abs(this.vx) > 20) {
+      this.runAnim += dt * Math.abs(this.vx) * 0.03;
+    }
+
+    // неуязвимость после удара
+    if (this.invuln > 0) this.invuln -= dt;
+
+    // падение в пропасть
+    if (this.y > H + 100) this.die();
+  },
+
+  die() {
+    if (!this.alive) return;
+    this.alive = false;
+    Audio.hurt();
+    burst(this.x, this.y, '#f44', 20);
+    Game.lives--;
+    setTimeout(() => Game.respawn(), 800);
+  },
+
+  draw(ctx, camX) {
+    if (!this.alive) return;
+    if (this.invuln > 0 && Math.floor(this.invuln * 20) % 2 === 0) return; // мигание
+
+    const sx = this.x - camX;
+    const sy = this.y;
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.scale(this.facing, 1);
+
+    // ноги (анимация бега)
+    const legOffset = this.onGround && Math.abs(this.vx) > 20 ? Math.sin(this.runAnim) * 4 : 0;
+    ctx.fillStyle = '#334';
+    ctx.fillRect(-8, 8, 6, 14 + legOffset);
+    ctx.fillRect(2, 8, 6, 14 - legOffset);
+
+    // скафандр (тело)
+    ctx.fillStyle = '#4af';
+    ctx.fillRect(-10, -8, 20, 20);
+    // детали скафандра
+    ctx.fillStyle = '#2a8';
+    ctx.fillRect(-6, -4, 12, 3);
+    ctx.fillStyle = '#ff0';
+    ctx.fillRect(-2, 2, 4, 4);
+
+    // шлем
+    ctx.fillStyle = '#eee';
+    ctx.beginPath();
+    ctx.arc(0, -14, 10, 0, Math.PI * 2);
+    ctx.fill();
+    // визор
+    ctx.fillStyle = '#223';
+    ctx.beginPath();
+    ctx.arc(2, -14, 6, 0, Math.PI * 2);
+    ctx.fill();
+    // блик
+    ctx.fillStyle = '#4af';
+    ctx.fillRect(3, -16, 2, 2);
+
+    // антенна
+    ctx.strokeStyle = '#888';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -24);
+    ctx.lineTo(0, -30);
+    ctx.stroke();
+    ctx.fillStyle = '#f44';
+    ctx.beginPath();
+    ctx.arc(0, -31, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+};
+
+// ---------- PORTAL ----------
+const Portal = {
+  x: 0, y: 0, active: false, t: 0,
+  spawn(x, y) {
+    this.x = x; this.y = y;
+    this.active = true;
+    this.t = 0;
+  },
+  update(dt) {
+    if (!this.active) return;
+    this.t += dt;
+  },
+  draw(ctx, camX) {
+    if (!this.active) return;
+    const sx = this.x - camX;
+    const pulse = Math.sin(this.t * 4) * 0.2 + 1;
+    ctx.save();
+    ctx.shadowColor = '#f4f';
+    ctx.shadowBlur = 30;
+    ctx.strokeStyle = '#f4f';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.ellipse(sx, this.y, 25 * pulse, 40 * pulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(sx, this.y, 15 * pulse, 30 * pulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+};
+
+// ---------- CHUNK GENERATOR ----------
+const Generator = {
+  lastX: 0,
+  level: 1,
+  coinsCollected: 0,
+  coinsTarget: 10,
+  tutorialStep: 0,
+
+  reset() {
+    this.lastX = 0;
+    this.level = 1;
+    this.coinsCollected = 0;
+    this.tutorialStep = 0;
+    // очищаем пулы
+    for (let p of platformPool) p.active = false;
+    for (let c of coinPool) c.active = false;
+    for (let e of enemyPool) e.active = false;
+    Portal.active = false;
+
+    // стартовая платформа (большая и безопасная)
+    const start = getPlatform();
+    start.spawn(0, H - 80, 400, 30);
+    this.lastX = 400;
+
+    // генерируем первые несколько чанков
+    for (let i = 0; i < 5; i++) this.generateChunk();
+  },
+
+  generateChunk() {
+    const diff = this.level;
+    const gapMin = 50 + diff * 5;
+    const gapMax = Math.min(140 + diff * 10, 220); // не больше макс. прыжка
+    const gap = gapMin + Math.random() * (gapMax - gapMin);
+
+    const platW = 100 + Math.random() * 100 - diff * 3;
+    const platWClamped = Math.max(70, platW);
+    const platX = this.lastX + gap;
+    const platY = H - 80 - Math.random() * 120;
+
+    const moving = diff > 2 && Math.random() < 0.2;
+    const p = getPlatform();
+    p.spawn(platX, platY, platWClamped, 20, moving, moving ? 60 : 0);
+
+    // монетка над платформой (в обучалке — обязательно, дальше — с шансом)
+    const coinChance = this.tutorialStep < 3 ? 1.0 : 0.6;
+    if (Math.random() < coinChance && this.coinsCollected < this.coinsTarget) {
+      const c = getCoin();
+      c.spawn(platX + platWClamped / 2, platY - 40);
+    }
+
+    // враг (появляется после обучалки)
+    if (this.tutorialStep >= 4 && diff >= 2 && Math.random() < 0.15 + diff * 0.05) {
+      const e = getEnemy();
+      e.spawn(platX + platWClamped / 2, platY - 80, 60 + diff * 15);
+    }
+
+    this.lastX = platX + platWClamped;
+    this.tutorialStep++;
+  },
+
+  update(camX) {
+    // генерируем впереди камеры
+    while (this.lastX < camX + W + 600) {
+      this.generateChunk();
+    }
+    // удаляем объекты, ушедшие далеко назад
+    for (let p of platformPool) {
+      if (p.active && p.x + p.w < camX - 200) p.active = false;
+    }
+    for (let c of coinPool) {
+      if (c.active && c.x < camX - 200) c.active = false;
+    }
+    for (let e of enemyPool) {
+      if (e.active && e.x < camX - 200) e.active = false;
+    }
+  },
+
+  spawnPortal() {
+    const p = getPlatform();
+    p.spawn(this.lastX + 100, H - 80, 200, 30);
+    Portal.spawn(this.lastX + 200, H - 140);
+    this.lastX += 300;
+  }
+};
+
+// ---------- CAMERA ----------
+const Camera = {
+  x: 0,
+  update(dt) {
+    const target = Player.x - W * 0.35;
+    this.x += (target - this.x) * Math.min(1, dt * 5);
+    if (this.x < 0) this.x = 0;
+  }
+};
+
+// ---------- GAME ----------
+const Game = {
+  state: 'menu', // menu | playing | gameover | levelcomplete
+  lives: 3,
+  lastTime: 0,
+
+  start() {
+    this.state = 'playing';
+    this.lives = 3;
+    overlay.classList.add('hidden');
+    ui.classList.remove('hidden');
+    Player.reset(200, H - 140);
+    Generator.reset();
+    Camera.x = 0;
+    this.updateUI();
+  },
+
+  respawn() {
+    if (this.lives <= 0) {
+      this.state = 'gameover';
+      this.showGameOver();
+      return;
+    }
+    // откатываемся к началу текущего "куска"
+    Player.reset(Math.max(100, Camera.x + 100), H - 200);
+    Player.invuln = 1.5;
+    this.updateUI();
+  },
+
+  completeLevel() {
+    this.state = 'levelcomplete';
+    Audio.portal();
+    Generator.level++;
+    setTimeout(() => {
+      this.start();
+    }, 1500);
+  },
+
+  showGameOver() {
+    overlay.classList.remove('hidden');
+    overlay.innerHTML = `
+      <h1 style="color:#f44;text-shadow:0 0 20px #f44;">GAME OVER</h1>
+      <p>Ты дошла до уровня ${Generator.level}</p>
+      <p>Попробуй ещё раз!</p>
+      <button id="restartBtn">ЗАНОВО</button>
+    `;
+    document.getElementById('restartBtn').onclick = () => this.start();
+  },
+
+  updateUI() {
+    coinsEl.textContent = Generator.coinsCollected;
+    targetEl.textContent = Generator.coinsTarget;
+    levelEl.textContent = Generator.level;
+    livesEl.textContent = this.lives;
+  },
+
+  update(dt) {
+    if (this.state !== 'playing') return;
+
+    Player.update(dt);
+    Camera.update(dt);
+    Generator.update(Camera.x);
+
+    for (let p of platformPool) p.update(dt);
+    for (let c of coinPool) c.update(dt);
+    for (let e of enemyPool) e.update(dt);
+    for (let p of particlePool) p.update(dt);
+    Portal.update(dt);
+
+    // сбор монет
+    for (let c of coinPool) {
+      if (!c.active) continue;
+      const dx = c.x - Player.x, dy = c.y - Player.y;
+      if (dx*dx + dy*dy < 25*25) {
+        c.active = false;
+        Generator.coinsCollected++;
+        Audio.coin();
+        burst(c.x, c.y, '#ff0', 12);
+        this.updateUI();
+        if (Generator.coinsCollected >= Generator.coinsTarget && !Portal.active) {
+          Generator.spawnPortal();
+        }
+      }
+    }
+
+    // столкновение с врагами
+    if (Player.invuln <= 0) {
+      for (let e of enemyPool) {
+        if (!e.active) continue;
+        if (Math.abs(e.x - Player.x) < (e.w/2 + Player.w/2) &&
+            Math.abs(e.y - Player.y) < (e.h/2 + Player.h/2)) {
+          // прыжок сверху убивает врага
+          if (Player.vy > 100 && Player.y < e.y) {
+            e.active = false;
+            Player.vy = -350;
+            Audio.coin();
+            burst(e.x, e.y, '#f44', 15);
+          } else {
+            Player.die();
+          }
+        }
+      }
+    }
+
+    // портал
+    if (Portal.active) {
+      const dx = Portal.x - Player.x, dy = Portal.y - Player.y;
+      if (dx*dx + dy*dy < 40*40) {
+        this.completeLevel();
+      }
+    }
+  },
+
+  draw() {
+    // фон
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    // звёзды (параллакс)
+    for (let s of stars) {
+      const sx = (s.x - Camera.x * s.speed) % W;
+      const x = sx < 0 ? sx + W : sx;
+      ctx.globalAlpha = s.brightness;
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(x, s.y, s.size, s.size);
+    }
+    ctx.globalAlpha = 1;
+
+    // далёкие планеты (декор)
+    ctx.fillStyle = '#422';
+    ctx.beginPath();
+    ctx.arc(W - 150 - Camera.x * 0.05, 100, 60, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#224';
+    ctx.beginPath();
+    ctx.arc(300 - Camera.x * 0.08, 180, 40, 0, Math.PI * 2);
+    ctx.fill();
+
+    // объекты мира
+    for (let p of platformPool) p.draw(ctx, Camera.x);
+    for (let c of coinPool) c.draw(ctx, Camera.x);
+    for (let e of enemyPool) e.draw(ctx, Camera.x);
+    Portal.draw(ctx, Camera.x);
+    Player.draw(ctx, Camera.x);
+    for (let p of particlePool) p.draw(ctx, Camera.x);
+
+    // подсказка обучалки
+    if (Generator.tutorialStep < 3 && this.state === 'playing') {
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.font = '16px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText('→ беги вправо и собирай энергоячейки', W/2, 40);
+    }
+  },
+
+  loop(ts) {
+    const dt = Math.min(0.033, (ts - this.lastTime) / 1000 || 0);
+    this.lastTime = ts;
+    this.update(dt);
+    this.draw();
+    Input.clear();
+    requestAnimationFrame(t => this.loop(t));
+  }
+};
+
+// ---------- СТАРТ ----------
+startBtn.onclick = () => Game.start();
+
+// пауза при сворачивании вкладки
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && Game.state === 'playing') {
+    // ничего не делаем — просто dt станет большим, но мы его ограничили 0.033
+  }
+});
+
+Game.loop(performance.now());
+</script>
+</body>
+</html>
